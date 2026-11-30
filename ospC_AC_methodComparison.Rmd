@@ -1,0 +1,771 @@
+---
+title: "ospC_AC_methods_ospCidentification_Di_et_al_2018_bioinformatic_methods"
+author: "SS"
+date: "2026-11-16"
+output: html_document
+---
+
+# *OspC* major allele identification using a modified bioinformatic pipeline from Di et. al (2018)
+
+This script provides the methods used to identification *ospC* major allele groups from deep sequenced *ospC* amplicon. Methods are reported in the accompanying manuscript, "New method for deep sequencing *Borrelia burgdorferi’s* outer surface protein C (*ospC*)" and are based on the [Di et. al (2018)](https://pubmed.ncbi.nlm.nih.gov/30158192/) bioinformatic methods of *ospC* major allele identification methods (with modifications).
+
+The pipeline was used to compare ospC major allele identification across amplification procedures, specifically the *ospC*\_AC primers presented in the accompanying manuscript and the *ospC* primers of [Bunikis et al. (2004)](https://pubmed.ncbi.nlm.nih.gov/15184561/) and [Di et. al (2018)](https://pubmed.ncbi.nlm.nih.gov/30158192/). Samples used were: EW16, EW48, EW49, EW72, EW75, EW7, EW83, EW85, and EW88 and can be found on NCBI’s sequence read archive (SRA) under BioProject PRJNA1558021. Amplicon sequences under different primer methods are distinguished as \`sample_Di\` for [Di et. al (2018)](https://pubmed.ncbi.nlm.nih.gov/30158192/) primers, `sample_Bunikis` for [Bunikis et al. (2004)](https://pubmed.ncbi.nlm.nih.gov/15184561/), and \`sample\` for *ospC*\_AC primers
+
+details can be found in the accompanying manuscript.
+
+Briefly, this pipeline maps deep sequenced *ospC* amplicon reads to an *ospC* reference genome fasta file and uses depth of coverage methods to determine if a major allele is present. While *ospC* major alleles can be identified, *ospC* haplotypes within major allele groups cannot be identified with this methods.
+
+# *ospC* method comparison
+
+We amplified the *ospC* gene from 10 *Borrelia burgdorferi* infected *Peromyscus leucopus* from a site in Newark, Delaware. *ospC* was amplified using three different protocols
+
+- [Di et al. (2018)](https://journals.asm.org/doi/full/10.1128/JCM.00940-18)
+
+- [Bunikis et al. (2004)](https://pubmed.ncbi.nlm.nih.gov/15184561/)
+
+- Our new *ospC*\_AC primers
+
+## Step 1: **Create a helper script to call in downstream steps**
+
+This script serves as a source for directory, file, and software paths. By changing paths in the helper file, file path variables can stay the same in downstream scripts. This script will be created and stored in `${START_DIR}/scripts` and can be created with any preferred text editing tools, for example `nano`
+
+### **`helpers.sh`**
+
+```{bash,eval=FALSE}
+
+###################
+## Set variables ##
+###################
+# Number of tasks to run in parallel (when specified)
+NUM_TASKS=30
+
+#############################
+## Paths to software tools ##     ## NEED TO CHANGE PATHS ##
+#############################
+# Software paths and the ability to use these bioinformatic tools will vary 
+FASTQC="/path/to/FastQC/installation"
+
+MULTIQC="/path/to/MultiQC/installation"
+
+TRIM_GALORE="/path/to/TrimGalore/installation"
+
+BWA="/path/to/bwa"
+
+PICARD="java -jar /path/to/picard.jar"
+
+GATK="/path/to/gatk/gatk"
+
+
+
+######################
+## BASE DIRECTORIES ##
+######################
+# Only the START_DIR NEEDS to be changed, however subdirectory names can also be changed if desired. These directories are the main directories that will hold starting information (scripts (helpers.sh), references (ospC), sequence read files, local blast directory)
+START_DIR=/path/to/starting/directory 
+
+SCRIPT_DIR=${START_DIR}/scripts
+
+REF_DIR=${START_DIR}/reference_genomes
+
+READ_DIR=${START_DIR}/sequence_reads
+
+#############################
+## OUTPUT FILE DIRECTORIES ##
+#############################
+READ_DIR=${START_DIR}/sequence_reads
+
+READ_QUAL_DIR=${START_DIR}/01_read_qual_reports
+
+TRIMMEDQC_READ_DIR=${START_DIR}/02_trimmedQC_reads
+
+TRIMMEDQC_READ_QUAL_DIR=${START_DIR}/03_trimmedQC_read_qual_reports
+
+MAP_BAM_DIR=${START_DIR}/04a_mapped_bam
+
+UNMAPPED_DIR=${START_DIR}/04b_unmapped_bam
+
+MAPPED_FQ_DIR=${MAP_BAM_DIR}/mapped_fq
+
+UNMAPPED_FQ_DIR=${UNMAPPED_DIR}/unmapped_fq
+
+MAP_STATS_DIR=${START_DIR}/05_mapped_stats
+
+
+###########
+## FILES ##
+###########
+OSPC_REF_UPDATED=/path/to/ospC/fasta/file/ospC_reference_Di_E3.fasta
+```
+
+## Step 2: Quality control and report
+
+This script will involve:
+
+- Initial quality control report using [FastQC](https://www.bioinformatics.babraham.ac.uk/projects/fastqc/) and summarize quality reports using [MultiQC](https://github.com/multiqc/multiqc)
+
+- Remove sequence reads not passing quality control filters using [Trim Galore](https://github.com/felixkrueger/trimgalore)
+
+- Post QC trimming quality report
+
+The steps will be run in parallel. Since the sequencing data is relatively small (one gene) parallel is more than enough to speed up the process rather than performing a SLURM ARRAY for this step.
+
+Before running, the slurm script header must be updated to individual settings, changes should be made in the slurm header where `[ ]` occurs. An email will be sent when the jobs ends, or if the job fails, reaches 80% of its allotted run time, and\\or reaches 90% of its allotted run time
+
+Additionally, the path to the helper file must also be updated and must contain the full file path without the use of variables.
+
+### `a_qualitycontrol.slurm`
+
+```{bash,eval=FALSE}
+#SBATCH --job-name=a_qualitycontrol
+#SBATCH --mem=[INSERT_MEMORY]
+#SBATCH -c [INSERT_CORES]
+#SBATCH --time=[INSERT_MAX_ALLOWED_RUN_TIME]
+#SBATCH --mail-type=END,FAIL,TIME_LIMIT_80,TIME_LIMIT_90
+#SBATCH --mail-user=[INSERT_EMAIL_FOR_UPDATES]
+
+
+######################
+## SET UP DIRECTORY ##
+######################
+
+# Call helper script
+source /full/path/to/scripts/helpers.sh
+
+
+# Make directories if not already present
+mkdir -p ${READ_QUAL_DIR}
+
+mkdir -p ${TRIMMEDQC_READ_DIR}
+
+mkdir -p ${TRIMMEDQC_READ_QUAL_DIR}
+
+
+# Get sample names 
+SAMPLE_NAMES=$(for i in ${READ_DIR}/*_R1_001.fastq.gz
+do
+echo "$(basename ${i%_R*})"
+done)
+
+
+####################
+## Inital read QC ##
+####################
+# Go into  read directory 
+cd ${READ_DIR}
+
+# Run FastQC for initial QC report 
+parallel --jobs ${NUM_TASKS} --halt soon,fail=1 \
+"${FASTQC} \
+{} \
+-o ${READ_QUAL_DIR}" ::: \
+${READ_DIR}/*.fastq.gz
+
+
+# Go into directory with Fastqc reports
+cd ${READ_QUAL_DIR}
+
+# Summarize FastQC reports across samples using MultiQC
+${MULTIQC} .
+
+mv multiqc_report.html ospC_reads_initial_multiqc_report.html
+
+
+#################
+## Trim Galore ##
+#################
+# Go into  read directory 
+cd ${READ_DIR}
+
+
+parallel --jobs ${NUM_TASKS} --halt soon,fail=1 \
+${TRIM_GALORE} \
+--length 20 \
+--quality 20 \
+--output_dir ${TRIMMEDQC_READ_DIR} \
+--paired {} {=s/_R1/_R2/=} ::: *_R1_001.fastq.gz
+
+
+# Move read reports to a seperate directory 
+cd ${TRIMMEDQC_READ_DIR}
+mv ${SAMPLE}*_trimming_report.txt ${TRIMMEDQC_READ_QUAL_DIR}
+
+
+
+
+#########################
+## POST TRIM GALORE QC ##
+#########################
+# Go into  trimmed read read directory 
+cd ${TRIMMEDQC_READ_DIR}
+
+# Run FastQC for initial QC report 
+parallel --jobs ${NUM_TASKS} --halt soon,fail=1 \
+"${FASTQC} \
+{} \
+-o ${TRIMMEDQC_READ_QUAL_DIR}" ::: \
+${TRIMMEDQC_READ_DIR}/*val_1.fq.gz
+
+
+# Go into directory with Fastqc reports
+cd ${TRIMMEDQC_READ_QUAL_DIR}
+
+# Summarize FastQC reports across samples using MultiQC
+${MULTIQC} .
+
+mv multiqc_report.html ospC_reads_quality_trimmed_multiqc_report.html
+
+```
+
+## Step 3: Map quality trimmed paired end reads to the *ospC* reference fasta file 
+
+This step will utilize the quality trimmed paired end reads from the previous step and map paired reads to a modified version of the [Di et al. (2018)](https://pubmed.ncbi.nlm.nih.gov/30158192/) *ospC* reference fasta file by including the reference sequence for *ospC* major allele E3 (NCBI accession number: EF592545). This reference fasta file can be found under `ospC_reference_Di_E3.fasta`
+
+This step will berun using a SLURM ARRAY to speed up the process. To prepare the SLURM ARRAY I need a tab delimited file with the first column corresponding to the slurm array job number and the second column referring to the sample name prefix. To get this, go into the directory with the QC trimmed sequence reads and:
+
+```{bash,eval=FALSE}
+######################
+## SET UP DIRECTORY ##
+######################
+
+# Call helper script
+source /full/path/to/scripts/helpers.sh
+
+# Go into script directory 
+cd ${SCRIPT_DIR}
+
+# List array jobs (30 jobs (10 samples * 3 methods))
+seq 1 30 > array_jobs_temp.txt
+
+# List all of the base sample names. This code only specifies the first reads so I am not duplicating the sameple names 
+for i in ${READ_DIR}/*_R1_001.fastq.gz; do
+  FILE=$(basename $i)
+  
+  SAMPLE=$(echo $FILE | awk -F_S '{print $1}')
+  
+  echo $SAMPLE  >> array_sample_temp.txt
+done
+
+
+# Combine the two txt file into my final tab delimited file 
+paste -d $'\t' array_jobs_temp.txt array_sample_temp.txt > mapping_array.txt
+
+# Remove temp files 
+rm array_sample_temp.txt
+
+rm array_jobs_temp.txt
+```
+
+Prior to mapping, the *ospC* reference file also needs to be indexed using [BWA](https://github.com/lh3/BWA) and will be run outside the of the SLURM ARRAY script do avoid issues.
+
+### `b_index_reference.slurm`
+
+```{bash,eval=FALSE}
+#SBATCH --job-name=b_index_reference
+#SBATCH --mem=[INSERT_MEMORY]
+#SBATCH -c [INSERT_CORES]
+#SBATCH --time=[INSERT_MAX_ALLOWED_RUN_TIME]
+#SBATCH --mail-type=END,FAIL,TIME_LIMIT_80,TIME_LIMIT_90
+#SBATCH --mail-user=[INSERT_EMAIL_FOR_UPDATES]
+
+###################
+## Set up script ##
+###################
+# Call helper script
+source /full/path/to/scripts/helpers.sh
+
+# Go into reference directory
+cd ${REF_DIR}
+
+# Index reference genome
+${BWA} index ${OSPC_REF_UPDATED}
+
+```
+
+Paired end reads will now be mapped to the `ospC_reference_Di_E3.fasta` with [`BWA`](https://github.com/lh3/BWA)`mem` and mapped reads will be processed using mostly [samtools](https://www.htslib.org/)
+
+### `c_map_and_process_reads.slurm`
+
+```{bash,eval=FALSE}
+#SBATCH --job-name=b_index_reference
+#SBATCH --mem=[INSERT_MEMORY]
+#SBATCH -c [INSERT_CORES]
+#SBATCH --time=[INSERT_MAX_ALLOWED_RUN_TIME]
+#SBATCH --mail-type=END,FAIL,TIME_LIMIT_80,TIME_LIMIT_90
+#SBATCH --mail-user=[INSERT_EMAIL_FOR_UPDATES]
+
+###################
+## Set up script ##
+###################
+# Call helper script
+source /full/path/to/scripts/helpers.sh
+
+# Set path to the SLURM ARRAY config file previously created containing two columns, the first column is the ArrayTaskID and the second column is the contig name
+
+config=${SCRIPT_DIR}/mapping_array.txt
+
+# Extract the samplename for the current $SLURM_ARRAY_TASK_ID ($SLURM_ARRAY_TASK_ID is the variable that sets up the job array)
+SAMPLE=$(awk -v ArrayTaskID=$SLURM_ARRAY_TASK_ID '$1==ArrayTaskID {print $2}' $config)
+###selects the value in the second column (sample ID) for the row with a value in the first column matching
+
+
+# Make directories if they are not already present
+mkdir -p ${MAP_BAM_DIR}
+
+mkdir -p ${UNMAPPED_DIR}
+
+mkdir -p ${UNMAPPED_FQ_DIR}
+
+mkdir -p ${MAP_STATS_DIR}
+
+mkdir -p ${MAP_BAM_SORT_DIR}
+
+mkdir -p ${OSPC_COVERAGE_DIR}
+
+
+#################################
+## Map reads to ospC reference ##
+#################################
+
+# Index reference genome
+  # Index genome files already present
+  
+#  Map paired end reads to ospC reference file 
+bwa mem ${OSPC_REF_UPDATED} ${TRIMMEDQC_READ_DIR}/${SAMPLE}_S*_R1_001_val_1.fq.gz ${TRIMMEDQC_READ_DIR}/${SAMPLE}*_R2_001_val_2.fq.gz > ${MAP_BAM_DIR}/${SAMPLE}.sam
+
+
+
+##############################
+## convert sam files to bam ##
+##############################
+# Go into directory with mapped reads
+cd ${MAP_BAM_DIR}
+
+# Make a bam formated file 
+samtools view -b ${SAMPLE}.sam > ${SAMPLE}.bam
+
+# delete sam file
+rm ${SAMPLE}.sam
+
+
+###################
+## Mapping stats ##
+###################
+# samtools stats 
+samtools stats ${SAMPLE}.bam > ${MAP_STATS_DIR}/${SAMPLE}.stats.txt
+
+
+# Flagstats
+samtools flagstat ${SAMPLE}.bam > ${MAP_STATS_DIR}/flagstats/${SAMPLE}.flagstats.txt
+
+
+#######################
+## Get coverage data ##
+#######################
+# Sort bam files 
+cd ${MAP_BAM_DIR}
+
+samtools sort ${SAMPLE}.bam -o ${MAP_BAM_SORT_DIR}/${SAMPLE}.sorted.bam
+
+
+# Index sorted bam files 
+cd ${MAP_BAM_SORT_DIR}
+
+samtools index ${SAMPLE}.sorted.bam
+
+
+# Coverage 
+samtools depth -aa ${SAMPLE}.sorted.bam > ${OSPC_COVERAGE_DIR}/${SAMPLE}.coverage.samtools.txt
+```
+
+## Step 4: Identify *ospC* major alleles 
+
+The next step will use R to process mapping depth of coverage data. I ran the *ospC* mapping bioinformatic protocol on all 72 *ospC*\_AC amplicon sequences (Supplementary Table 10) and then continued with the primer comparison methods. For the primer comparison methods, I ran the same pipeline on the Di and Bunikis amplicon sequences and combined the 10 corresponding samples from the *ospC*\_AC data (Supplementary Table 9).
+
+```{r,eval=FALSE}
+
+
+######################
+## Set up directory ## 
+######################
+# File paths 
+
+READ_DEPTH_AC_PRIMERS <- "/path/to/ospC_AC_primer_coverage_files" # Path to depth of coverage files for AC primers
+
+
+READ_DEPTH_DI_BUNIKIS_PRIMERS <- "/path/to/ospC_Di_and_Bunikis_primer_coverage_files" # Path to depth of coverage graphs for Bunikis and Di primers
+
+
+## Load packages
+library(ggplot2)
+library(dplyr)
+library(readr)
+
+######################################################
+## AC PRIMERS: process ospC depth of coverage stats ##
+######################################################
+# Set working directory 
+setwd(READ_DEPTH_AC_PRIMERS)
+
+# files for analysis
+(ospC_AC_files <- list.files()[grep(".coverage.samtools.txt", list.files())]) 
+
+
+
+# data processing for all files using a for-loop
+dat <- list() # empty list to save data
+
+for(i in seq_along(ospC_AC_files)){
+  
+  ## load data
+  file.i <- ospC_AC_files[i] # select file name
+  
+  dat.i <- read_tsv(file.i, col_names = FALSE, show_col_types = FALSE) %>%
+    mutate(X1 = gsub(";.*","",X1)) # Read in file and shorted ospC reference file name 
+  
+  ## status update
+  cat(paste0("Working on file ", file.i))
+  
+  ## Get sample ID
+  id.i <- sub(".coverage.samtools.txt", "", file.i)
+  
+  ## process data
+  dat.i.n <- dat.i %>%
+    filter(X2 > 100 & X2 < 610) %>%
+    group_by(X1) %>%
+    summarise(mean_cov_middle = mean(X3), 
+              sd_cov_middle = sd(X3),
+              ref_len = length(unique(X2))) %>%
+    rename("Ref_allele" = "X1") %>%
+    mutate(ID = id.i) %>%
+    mutate(rel_cov_middle = (mean_cov_middle/sum(mean_cov_middle))) %>%
+    arrange(desc(rel_cov_middle))
+  
+  ## save to list
+  dat[[i]] <- dat.i.n
+  
+}
+
+## Convert to data frame and save 
+ospC_AC_dat.n <- do.call("rbind", dat)
+
+
+## Filter for true infections 
+ospC_AC_dat.nn <- ospC_AC_dat.n %>%
+  filter(rel_cov_middle >= 0.01)
+
+## Use ospC_AC_dat.nn to create table  data 
+ospC_AC_TrueInf <- ospC_AC_dat.nn %>%
+  dplyr::rename(mean.depth.of.coverage = mean_cov_middle) %>%
+  dplyr::rename(sd.depth.of.coverage = sd_cov_middle) %>%
+  dplyr::rename(ospC = Ref_allele) %>%
+  dplyr::rename(relative.coverage = rel_cov_middle) %>%
+  mutate(across(where(is.numeric), round, 2)) %>%
+  mutate(sample=sub(".coverage.samtools.txt","",ID)) %>%
+  mutate(ospC=sub(";.*","", ospC)) %>%
+  select(sample, ospC, relative.coverage , mean.depth.of.coverage,
+         sd.depth.of.coverage) %>%
+  mutate(method="AC")
+
+
+
+## Save true infection file as ExcelSheet
+write_xlsx(list(TrueInf=ospC_AC_TrueInf,all_dat=ospC_AC_dat.nn), path = paste0(MAIN_DIR,"/ospC_AC_TrueInf.xlsx"))
+
+####################################################
+## AC PRIMERS:Graph ospC allele depth of coverage ##
+####################################################
+# Using files from previously defined ospC_AC_files 
+
+## Graph depth of coverage for each sample 
+
+# Define color pallete used 
+cbPallette <- c ("azure4", "dodgerblue", "tan", "orchid", "cyan2", 
+                 "darkgreen", "black","darkorange", "deeppink2",
+                 "darkred", "darkgoldenrod", "chartreuse", "darkslategray", "yellow",
+                 "orangered","darkseagreen1","darkorchid4","blue4","burlywood4",
+                 "grey26","red")
+
+
+## Create an empty list to save plots to 
+plot_list=list()
+
+## For loop to create graph and save
+for (i in 1:length(ospC_AC_files)){
+  
+  file.i <- ospC_AC_files[i]
+  
+  dfx.i <- read_tsv(file.i,col_names = FALSE) %>%
+    mutate(X1 = gsub(";.*","",X1)) # Read in file and shorted ospC reference file name 
+  
+  ids.i <- sub(".coverage.samtools.txt", "", file.i) # Get sample name 
+  
+  
+  plot_list[[i]]= ggplot(dfx.i, aes(x= X2, y=X3)) +
+    ggtitle(ids.i) + # Adds sample ID 
+    geom_line(aes(color = X1)) +
+    scale_color_manual(values = cbPallette) +
+    labs(fill = "ospC lineage") +
+    ylab("Depth of coverage") +
+    xlab("ospC sequence coordinates (bp)") +
+    theme_classic() +
+    theme(plot.title = element_text(hjust = 0.5))
+  ggsave(paste0(ids.i,".png"), width = 8, height = 5,
+         path =READ_DEPTH_GRAPHS_AC_PRIMERS )
+}
+
+
+
+################################################################
+## DI & BUNIKIS PRIMERS: Process ospC depth of coverage stats ##
+################################################################
+# Set working directory 
+setwd(READ_DEPTH_DI_BUNIKIS_PRIMERS)
+
+# files for analysis
+(ospC_DB_files <- list.files()[grep(".coverage.samtools.txt", list.files())]) 
+
+
+# data processing for all files using a for-loop
+dat <- list() # empty list to save data
+
+for(i in seq_along(ospC_DB_files)){
+  
+  ## load data
+  file.i <- ospC_DB_files[i] # select file name
+  
+  dat.i <- read_tsv(file.i, col_names = FALSE, show_col_types = FALSE) %>%
+    mutate(X1 = gsub(";.*","",X1)) # Read in file and shorted ospC reference file name 
+  
+  ## status update
+  cat(paste0("Working on file ", file.i))
+  
+  ## Get sample ID
+  id.i <- sub(".coverage.samtools.txt", "", file.i)
+  
+  ## process data
+  dat.i.n <- dat.i %>%
+    filter(X2 >100 & X2 <610) %>%
+    group_by(X1) %>%
+    summarise(mean_cov_middle = mean(X3), 
+              sd_cov_middle = sd(X3),
+              ref_len = length(unique(X2))) %>%
+    rename("Ref_allele" = "X1") %>%
+    mutate(ID = id.i) %>%
+    mutate(rel_cov_middle = (mean_cov_middle/sum(mean_cov_middle))) %>%
+    arrange(desc(rel_cov_middle))
+  
+  ## save to list
+  dat[[i]] <- dat.i.n
+  
+}
+
+## Convert to data frame and save 
+ospC_DB_dat.n <- do.call("rbind", dat)
+
+
+## Filter for true infections 
+ospC_DB_dat.nn <- ospC_DB_dat.n %>%
+  filter(rel_cov_middle >= 0.01)
+
+## Use ospC_DB_dat.nn to create table of data 
+ospC_DB_TrueInf <- ospC_DB_dat.nn %>%
+  dplyr::rename(mean.depth.of.coverage = mean_cov_middle) %>%
+  dplyr::rename(sd.depth.of.coverage = sd_cov_middle) %>%
+  dplyr::rename(ospC = Ref_allele) %>%
+  dplyr::rename(relative.coverage = rel_cov_middle) %>%
+  mutate(across(where(is.numeric), round, 2)) %>%
+  mutate(sample=sub(".coverage.samtools.txt","",ID)) %>%
+  mutate(ospC=sub(";.*","", ospC)) %>%
+  select(sample, ospC, relative.coverage, mean.depth.of.coverage,
+         sd.depth.of.coverage) %>%
+  mutate(method=gsub(".*_", "", sample)) 
+
+
+
+## Save true infection file as ExcelSheet
+write_xlsx(list(TrueInf=ospC_DB_TrueInf,all_prop5=ospC_DB_dat.nn,
+                all_dat= ospC_DB_dat.n), path = paste0(MAIN_DIR,"/ospC_DI_and_Bunikis_TrueInf.xlsx"))
+
+
+####################################################
+## DI & BUNIKIS PRIMERS:Graph ospC allele depth of coverage ##
+####################################################
+# Using files from previously defined ospC_DB_files 
+
+## Graph depth of coverage for each sample 
+
+# Define color pallete used 
+cbPallette <- c ("azure4", "dodgerblue", "tan", "orchid", "cyan2", 
+                 "darkgreen", "black","darkorange", "deeppink2",
+                 "darkred", "darkgoldenrod", "chartreuse", "darkslategray", "yellow",
+                 "orangered","darkseagreen1","darkorchid4","blue4","burlywood4",
+                 "grey26","red")
+
+
+## Create an empty list to save plots to 
+plot_list=list()
+
+## For loop to create graph and save
+for (i in 1:length(ospC_DB_files)){
+  
+  dfx.i <- read_tsv(file=ospC_DB_files[i],col_names = FALSE) %>%
+    mutate(X1 = gsub(";.*","",X1)) # Read in file and shorted ospC reference file name 
+  
+  ids.i <- sub(".coverage.samtools.txt", "", paste0(ospC_DB_files[i])) # Get sample name 
+  
+  
+  plot_list[[i]]= ggplot(dfx.i, aes(x= X2, y=X3)) +
+    ggtitle(ids.i) + # Adds sample ID and species 
+    geom_line(aes(color = X1)) +
+    scale_color_manual(values = cbPallette) +
+    labs(fill = "ospC lineage") +
+    ylab("Depth of coverage") +
+    xlab("ospC sequence coordinates (bp)") +
+    theme_classic() +
+    theme(plot.title = element_text(hjust = 0.5))
+  ggsave(paste0(ospC_DB_files[i],".png"), width = 8, height = 5, 
+         path = READ_DEPTH_GRAPHS_DI_BUNIKIS_PRIMERS)
+}
+
+
+
+############################################################
+## Comparing primer ospC depth of coverage identification ##
+############################################################
+ospC_primer_comparison <- ospC_AC_TrueInf %>% # Filter for 10 samples used in comparison 
+  filter(sample == "EW13" | sample == "EW16" | sample == "EW48" | sample == "EW49" | 
+           sample == "EW72" | sample == "EW75" | sample == "EW7" | sample == "EW83" | 
+           sample == "EW85" | sample == "EW88") %>%
+  full_join(ospC_DB_TrueInf) %>% # Combine primer datasets 
+  ## Manipulate data to make common sample ID
+  mutate(ID=(paste0(sample))) %>%
+  mutate(ID=gsub("_[a-zA-Z].*", "", ID)) %>%
+  mutate(ID=gsub("_", "", ID)) %>%
+  mutate(sample=paste0(ID,"_",method)) %>%
+  select(method, ospC, mean.depth.of.coverage,relative.coverage,
+         sd.depth.of.coverage, ID) %>%
+  pivot_wider(names_from=method, values_from = c(mean.depth.of.coverage,
+                                                 relative.coverage,sd.depth.of.coverage)) %>%
+  select(ID, ospC,mean.depth.of.coverage_AC,sd.depth.of.coverage_AC,relative.coverage_AC,
+         mean.depth.of.coverage_Di,sd.depth.of.coverage_Di,relative.coverage_Di,
+         mean.depth.of.coverage_Bunikis,sd.depth.of.coverage_Bunikis,relative.coverage_Bunikis)
+
+
+#########################
+## Procrustes Rotation ##
+#########################
+# I will use a Procrustes Rotation to compare ospC major alleles identified within
+# each infection across primer sets. OspC major alleles will be compared based on 
+# their relative depth of coverage frequency. This analyses will involved three
+# matrixes (one for each primer) containing the relative frequencies of major alleles
+# within each individual. I will use the raw matrix to calculate a distance matrix
+# between individuals based on allele composition and then perform a NMDS to get ordinate points
+# I will then use the Procrustes Rotation to overlay the three plots to access the relationships
+# between individuals across primers (the analyses tries to minimize the sum of squares distance)
+# Then I will get the Procrustes statistic lower means stronger concordinance between 
+# points (more similarity), then I will use a protest for signficance testing 
+
+## STEP 1: Create Raw matrix containing relative depth of coverage for major 
+## alleles within individual infections and compute Bray-Curtis dissimilarities
+
+# ospC AC primers
+ospC_matrix_AC <- ospC_primer_comparison %>%
+  dplyr::select(ID, ospC, relative.coverage_AC) %>%
+  pivot_wider(names_from = ospC, values_from = relative.coverage_AC, values_fill = 0) %>%
+  column_to_rownames("ID") %>%
+  mutate(across(where(is.numeric), ~replace_na(., 0)))
+
+ospC_matrix_AC_dissimilarity <- vegdist(ospC_matrix_AC, method = "bray")
+
+  
+
+# Di et al. 2018 primers
+ospC_matrix_DI <- ospC_primer_comparison %>%
+  dplyr::select(ID, ospC, relative.coverage_Di) %>%
+  pivot_wider(names_from = ospC, values_from = relative.coverage_Di, values_fill = 0) %>%
+  column_to_rownames("ID") %>%
+  mutate(across(where(is.numeric), ~replace_na(., 0)))
+
+ospC_matrix_DI_dissimilarity <- vegdist(ospC_matrix_DI, method = "bray")
+
+
+# Bunikis et al. 2004 primers
+ospC_matrix_BUNIKIS <- ospC_primer_comparison %>%
+  dplyr::select(ID, ospC, relative.coverage_Bunikis) %>%
+  pivot_wider(names_from = ospC, values_from = relative.coverage_Bunikis, values_fill = 0) %>%
+  column_to_rownames("ID") %>%
+  mutate(across(where(is.numeric), ~replace_na(., 0)))
+
+ospC_matrix_BUNIKIS_dissimilarity <- vegdist(ospC_matrix_BUNIKIS, method = "bray")
+
+
+## STEP 2: Run NMDS and plot
+
+# ospC AC primers
+ospC_AC_NMDS <- metaMDS(ospC_matrix_AC_dissimilarity,k=2) #NMDS
+
+print(ospC_AC_NMDS$stress)
+
+
+# Di et al. 2018 primers
+ospC_DI_NMDS <- metaMDS(ospC_matrix_DI_dissimilarity,k=2) #NMDS
+
+print(ospC_DI_NMDS$stress) 
+
+
+# Bunikis et al. 2004 primers
+ospC_BUNIKIS_NMDS <- metaMDS(ospC_matrix_BUNIKIS_dissimilarity,k=2) #NMDS
+
+print(ospC_BUNIKIS_NMDS$stress) 
+
+
+## STEP 3:  2 configuration procrustes, symmetric = true because neither dataset is considered the "base" and represent independent primer methods
+
+# ospC AC vs Di et al primers
+ospC_AC_proc <- procrustes(X = ospC_AC_NMDS, Y = ospC_DI_NMDS, symmetric = TRUE, scale = TRUE)
+
+summary(ospC_AC_proc)
+
+# Significance (p-value): The probability that a Procrustes correlation as large as 
+# (or larger than) the observed value could be generated randomly through row 
+# permutations of matrix Y.
+protest(X = ospC_AC_NMDS, Y = ospC_DI_NMDS, symmetric = TRUE,permutations = 999)
+
+plot(ospC_AC_proc, kind = 0,
+     main = expression("Procrustes Superimposition: "~ italic("ospC") ~"_AC vs Di et al. (2018) primers"),cex.main=2)
+points(ospC_AC_proc, display = "target", col = "black", pch = 1,cex=1.5)
+arrows(x0 = ospC_AC_proc$X[, 1], y0 = ospC_AC_proc$X[, 2], 
+       x1 = ospC_AC_proc$Yrot[, 1], y1 = ospC_AC_proc$Yrot[, 2], 
+       length = 0.05, col = "black", lwd = 1.5)
+
+
+# ospC AC vs Bunikis et al primers
+ospC_AC_proc.Binikis <- procrustes(X = ospC_AC_NMDS, Y = ospC_BUNIKIS_NMDS, 
+                                   symmetric = TRUE, scale = TRUE)
+summary(ospC_AC_proc.Binikis)
+
+protest(X = ospC_AC_NMDS, Y = ospC_BUNIKIS_NMDS, symmetric = TRUE,permutations = 999)
+
+plot(ospC_AC_proc.Binikis, kind = 0,
+     main = expression("Procrustes Superimposition: "~ italic("ospC") ~"_AC vs Bunikis et al. (2004) primers"),cex.main=2)
+points(ospC_AC_proc.Binikis, display = "target", col = "black", pch = 1,cex=1.5)
+arrows(x0 = ospC_AC_proc.Binikis$X[, 1], y0 = ospC_AC_proc.Binikis$X[, 2], 
+       x1 = ospC_AC_proc.Binikis$Yrot[, 1], y1 = ospC_AC_proc.Binikis$Yrot[, 2], 
+       length = 0.05, col = "black", lwd = 1.5)
+
+
+# Di vs Bunkis primers
+ospC_DI_proc.Binikis <- procrustes(X = ospC_DI_NMDS, Y = ospC_BUNIKIS_NMDS, 
+                                   symmetric = TRUE, scale = TRUE)
+summary(ospC_DI_proc.Binikis)
+
+protest(X = ospC_DI_NMDS, Y = ospC_BUNIKIS_NMDS, symmetric = TRUE,permutations = 999)
+
+plot(ospC_DI_proc.Binikis, kind = 0,
+     main = expression("Procrustes Superimposition: Di et al. (2018) vs Bunikis et al. (2004) primers"),cex.main=2)
+points(ospC_DI_proc.Binikis, display = "target", col = "black", pch = 1,cex=1.5)
+arrows(x0 = ospC_DI_proc.Binikis$X[, 1], y0 = ospC_DI_proc.Binikis$X[, 2], 
+       x1 = ospC_DI_proc.Binikis$Yrot[, 1], y1 = ospC_DI_proc.Binikis$Yrot[, 2], 
+       length = 0.05, col = "black", lwd = 1.5)
+
+```

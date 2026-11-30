@@ -1,0 +1,723 @@
+---
+title: "ospC_AC_DADA2_pipeline"
+author: "SAS"
+date: "2026-11-16"
+output: html_document
+---
+
+## New method for deep sequencing *Borrelia burgdorferi’s* outer surface protein C (*ospC*)
+
+This document contains the DADA2 based methods for ASV identification for deep sequenced *ospC* amplicon from *B. burgdorferi* infections.
+
+Data overview: We amplified the *ospC* gene from *Borrelia burgdorferi* infected white-footed mice (*Peromyscus leucopus*) in Delaware. *OspC* was amplified using a nested PCR with newly designed primers targeting around a 520bp region of the gene. Amplicon was NOT sheared and was sequenced on an Illumina Miseq with 2x300 reads. Details can be found in the accompanying manuscript.
+
+## Step 1: Create a helper script to call in downstream steps
+
+This script serves as a source for directory, file, and software paths. By changing paths in the helper file, file path variables can stay the same in downstream scripts. This script will be created and stored in `${START_DIR}/scripts` and can be created with any preferred text editing tools, for example `nano`
+
+### `helpers.sh`
+
+```{bash,eval=FALSE}
+###################
+## Set variables ##
+###################
+# Number of tasks to run in parallel (when specified)
+NUM_TASKS=32
+
+# ospC_AC_Fn primer sequence
+FWDPRIMER="GCTGATGAGTCTGTTAAAGGGCC" 
+
+# ospC_AC_Rn primer sequence
+REVPRIMER="TTCTGCCACAACAGGACTTGTAAG"
+
+#############################
+## Paths to software tools ## 
+#############################
+# Software paths and the ability to use these bioinformatic tools will vary 
+FASTQC="[/path/to/FastQC/installation]"
+
+MULTIQC="[/path/to/MultiQC/installation]"
+
+MAKEBLASTDB="/path/to/makeblastdb"
+
+BLASTN="/path/to/blastn"
+
+######################
+## BASE DIRECTORIES ##
+######################
+# Only the START_DIR NEEDS to be changed, however subdirectory names can also be changed if desired. These directories are the main directories that will hold starting information (scripts (helpers.sh), references (ospC), sequence read files, local blast directory)
+START_DIR=/path/to/starting/directory 
+
+SCRIPT_DIR=${START_DIR}/scripts
+
+REF_DIR=${START_DIR}/reference_genomes
+
+READ_DIR=${START_DIR}/sequence_reads
+
+BLAST_DIR=${START_DIR}/ospC_BLAST
+
+DB_DIR=${BLAST_DIR}/db
+
+#############################
+## OUTPUT FILE DIRECTORIES ##
+#############################
+# Directories to hold output files 
+
+READ_QUAL_DIR=${START_DIR}/01_read_qual_reports
+
+NO_PRIMER_READ_DIR=${START_DIR}/02_trimmedQC_reads_no_primers
+
+NO_PRIMER_READ_QUAL_DIR=${START_DIR}/03_trimmedQC_reads_no_primers_qual_reports
+
+DADA2_DIR=${START_DIR}/06_DADA2
+
+DADA2_FILTERED_READS=${DADA2_DIR}/dada2_filtered_reads
+
+###########
+## FILES ##
+###########
+OSPC_REF_UPDATED=/path/to/ospC/fasta/file/ospC_reference_Di_E3.fasta
+
+ASV_OSPC_BLAST_RESULTS=${BLAST_DIR}/ASV_ospC_blast_results_1eneg50.tsv # ASV ospC BLAST result file from d_blast_asvs.slurm
+```
+
+## Step 2: DADA2 - prepare sequence reads
+
+### initial quality report - raw sequence reads
+
+Perform an initial quality control on the sequencing reads using [FastQC](https://www.bioinformatics.babraham.ac.uk/projects/fastqc/) and summarize quality reports using [MultiQC](https://github.com/multiqc/multiqc). FastQC will be run in parallel.
+
+Before running, the slurm script header must be updated to individual settings, changes should be made in the slurm header where `[ ]` occurs. An email will be sent when the jobs ends, or if the job fails, reaches 80% of its allotted run time, and\\or reaches 90% of its allotted run time
+
+Additionally, the path to the helper file must also be updated and must contain the full file path without the use of variables.
+
+#### `a_qualitycontrol.slurm`
+
+```{bash,eval=FALSE}
+#!/bin/bash
+#SBATCH --job-name=a_qualitycontrol
+#SBATCH --mem=[INSERT_MEMORY]
+#SBATCH -c [INSERT_CORES]
+#SBATCH --time=[INSERT_MAX_ALLOWED_RUN_TIME]
+#SBATCH --mail-type=END,FAIL,TIME_LIMIT_80,TIME_LIMIT_90
+#SBATCH --mail-user=[INSERT_EMAIL_FOR_UPDATES]
+
+######################
+## SET UP DIRECTORY ##
+######################
+
+## Call helper script
+source /full/path/to/scripts/helpers.sh
+
+## Make directories of not already present 
+mkdir -p ${READ_QUAL_DIR}
+
+mkdir -p ${NO_PRIMER_READ_DIR}
+
+mkdir -p ${NO_PRIMER_READ_QUAL_DIR}
+
+
+########################
+## QUALITY ASSESSMENT ##
+########################
+
+# Go into directory with sequence reads
+cd ${READ_DIR}
+
+# Create quality assessment reports for each pairwise sequence reads using FastQC.
+parallel --jobs ${NUM_TASKS} --halt soon,fail=1 \
+"${FASTQC} \
+{} \
+-o ${READ_QUAL_DIR}" ::: \
+${READ_DIR}/*.fastq.gz
+
+
+# Go into directory with Fastqc reports
+cd ${READ_QUAL_DIR}
+
+# Summarize FastQC reports across samples using MultiQC
+${MULTIQC} .
+
+mv multiqc_report.html ospC_reads_initial_multiqc_report.html
+
+```
+
+### Remove primer sequences
+
+I will not filter sequences based on quality prior to DADA2, as that is not the recommended protocol. I will however use cutadapt to remove the primer sequences from each read. This is important as the ambiguous nucleotides in unremoved primers will interfere with the dada2 pipeline. I do not have to remove illumina adapters because sequencing data begins at the start of the target DNA, and so while you can get adapters at the 3' end of reads, this will only happen if the DNA fragment is shorter than the read length. Because our DNA fragment (520bp) is NOT shorter than the read length (300bp) we will not get the adapters at the 3' nor the opposite primer
+
+Before running, the slurm script header must be updated to individual settings, changes should be made in the slurm header where `[ ]` occurs. An email will be sent when the jobs ends, or if the job fails, reaches 80% of its allotted run time, and\\or reaches 90% of its allotted run time. Additionally, the path to the helper file must also be updated and must contain the full file path without the use of variables.
+
+#### `b_remove_primers.slurm`
+
+```{bash,eval=FALSE}
+#!/bin/bash
+#SBATCH --job-name=b_remove_primers
+#SBATCH --mem=[INSERT_MEMORY]
+#SBATCH -c [INSERT_CORES]
+#SBATCH --time=[INSERT_MAX_ALLOWED_RUN_TIME]
+#SBATCH --mail-type=END,FAIL,TIME_LIMIT_80,TIME_LIMIT_90
+#SBATCH --mail-user=[INSERT_EMAIL_FOR_UPDATES]
+
+######################
+## SET UP DIRECTORY ## 
+######################
+
+# Call helper script
+source /full/path/to/scripts/helpers.sh 
+
+# VARIABLES
+SAMPLE_NAMES=$(for i in ${READ_DIR}/*_R1_001.fastq.gz
+do
+echo "$(basename ${i%_R*})"
+done)
+
+##################
+## Run cutadapt ##
+##################
+# Go into directory with reads 
+
+# Running using the documentation listed recommended method for primer trimming of paired end reads when the the reads are shorer than the amplicon ().
+
+for i in ${SAMPLE_NAMES}
+do
+cutadapt -g ^${FWDPRIMER} -G ^${REVPRIMER} --discard-untrimmed \
+ -o ${NO_PRIMER_READ_DIR}/${i}_R1_001_no.primers.fq.gz \
+ -p ${NO_PRIMER_READ_DIR}/${i}_R2_001_no.primers.fq.gz \
+ ${READ_DIR}/${i}*_R1_001.fastq.gz ${READ_DIR}/${i}*_R2_001.fastq.gz
+done
+
+
+###################################
+## POST TRIMMING QUALITY CONTROL ##
+###################################
+# run fastqc on trimmed reads
+parallel --jobs ${NUM_TASKS} --halt soon,fail=1 \
+"${FASTQC} \
+{} \
+-o ${NO_PRIMER_READ_QUAL_DIR}" ::: \
+${NO_PRIMER_READ_DIR}/*_no.primers.fq.gz
+
+# run multiqc to summarize
+cd ${NO_PRIMER_READ_QUAL_DIR}
+multiqc .
+mv multiqc_report.html no.primers.adapters_read_multiqc_report.html
+
+```
+
+## Step 3: DADA2 - run
+
+DADA2 is run in R, the `.r` script below will be run using a bash wrapper script
+
+### `c_dada2.r`
+
+```{r,eval=FALSE}
+#!/usr/bin/env Rscript
+
+######################### STEP 1: PREPARE R SCRIPT AND ENVIRONMENT #########################
+
+##########################################
+## Set up bash wrapper script variables ##    # MAY NEED TO CHANGE BASED ON CURRENT RUN #
+##########################################
+args <- commandArgs(trailingOnly = TRUE) # Reads in command line arguments
+
+# This will be the first parameter corresponding to the directory with the trimmed QC reads with no primers 
+READ_DIR <- args[1] 
+
+# This will be the second parameter corresponding to the directory with DADA2 output
+DADA2_DIR <- args[2] 
+
+# Third parameter to the directory contianing sequencing reads trimmed and filtered with DADA2
+DADA2_FILTERED_READS <- args[3] 
+
+
+###################
+## Load packages ##    
+###################
+library(dplyr)
+library(readr)
+library(dada2)
+library(seqinr)
+library(tidyverse)
+library(tibble)
+
+###########################
+## Set working directory ##
+###########################
+setwd(DADA2_DIR)
+
+
+######################### STEP 2: DADA2  #########################
+
+#############################
+## Read in sequencing dada ##
+#############################
+# Set the path to fastq files containing forward and reverse reads with primer sequences trimmed
+path_to_fastq <- paste0(READ_DIR) 
+
+# Check path files 
+list.files(path_to_fastq)
+
+## Read in file names 
+# Forward and reverse fastq filenames have format: SAMPLENAME_S[num]_R1_001_val_1.fq.gz and SAMPLENAME_S[num]_R2_001_val_2.fq.gz
+fnFs <- sort(list.files(path_to_fastq, pattern="_R1_001_no.primers.fq.gz", full.names = TRUE))
+fnRs <- sort(list.files(path_to_fastq, pattern="_R2_001_no.primers.fq.gz", full.names = TRUE))
+
+# Extract sample names, assuming filenames have format: SAMPLENAME_S[NUM]*
+sample.names <- sapply(strsplit(basename(fnFs), "_S"), `[`, 1)
+
+
+
+
+
+##########################
+## Plot initial quality ##
+##########################
+# DADA2 QC plots. Using the DADA2's QC plot function, create initial QC plots for forward reads and filtered reverse reads. This will be done in a for loop on a subset of samples to avoid visualization issues with too many graphs on one page 
+
+BATCH.SIZE <- 25 # Number of samples to plot on one page 
+
+for (i in seq(1, length(sample.names), by = BATCH.SIZE)) {
+  START <- i
+  
+  END <- min(i + BATCH.SIZE - 1, length(sample.names))
+  
+  
+  print(paste0("start ", START, "  end ", END))
+  
+  
+  ## PLot forward reads for batch set of samples
+  
+  png(paste0("dada2_plot_QC_RorwardReads_filtered_batchs",START,"_",END,".png"), width=18, height=15, units="in", res=300)
+  
+  plotQualityProfile(fnFs[START:END])
+  
+  dev.off()
+  
+  
+  ## PLot Reverse reads for batch set of samples
+  png(paste0("dada2_plot_QC_ReverseReads_filtered_batchs",START,"_",END,".png"), width=18, height=15, units="in", res=300)
+  
+  plotQualityProfile(fnRs[START:END])
+  
+  dev.off()
+}
+
+
+
+
+###########################
+## DADA2 filter and trim ##
+###########################
+# Asign filenames for the DADA2 filtered fastq files 
+filtFs <- file.path(DADA2_FILTERED_READS, paste0(sample.names, "_F_filt.fastq.gz"))
+filtRs <- file.path(DADA2_FILTERED_READS, paste0(sample.names, "_R_filt.fastq.gz"))
+
+names(filtFs) <- sample.names
+names(filtRs) <- sample.names
+
+
+# Filter maxN=0 (no Ns in sequence allowed), rm.phix=TRUE (default, removes reads that match the illumina phiX bacteriophage DNA that is often added to runs), maxEE=c(2,2) ( the maximum expected number of errors in paired end reads; forward and reverse reads with more than 2 expected errors are removed), truncQ=2 (default removes any basepairs after a bp had a quality score less than or equal to 2 ), truncate forward and reverse reads to 270bp
+
+out <-  filterAndTrim(fnFs, filtFs, fnRs, filtRs,
+                      maxN=0, maxEE=c(2,2),truncQ=2,truncLen=c(270,270), rm.phix = TRUE, compress=TRUE, multithread=TRUE) 
+
+
+## Manipulate out dataframe to show the number of reads removed 
+out.n <- as.data.frame(out) %>%
+  mutate(reads.removed=(reads.in - reads.out)) %>%
+  rownames_to_column("sample")
+
+## Save dataframe as table 
+write.table(out.n, "DADA2_filtered_reads_report.txt", sep = "\t", col.names = TRUE,row.names = FALSE, quote = FALSE)
+
+
+## DADA2 QC plots. Using the DADA2's QC plot function, create QC plots for filtered forward reads and filtered reverse reads. This will be done in a for loop on a subset of samples to avoid visualization issues with too many graphs on one page 
+
+BATCH.SIZE <- 20 # Number of samples to plot on one page 
+
+for (i in seq(1, length(sample.names), by = BATCH.SIZE)) {
+  START <- i
+  
+  END <- min(i + BATCH.SIZE - 1, length(sample.names))
+  
+  
+  print(paste0("start ", START, "  end ", END))
+  
+  
+  ## PLot forward reads for batch set of samples
+  
+  png(paste0("dada2_plot_QC_RorwardReads_filtered_batchs",START,"_",END,".png"), width=13, height=15, units="in", res=300)
+  
+  plotQualityProfile(filtFs[START:END])
+  
+  dev.off()
+  
+  
+  ## PLot Reverse reads for batch set of samples
+  png(paste0("dada2_plot_QC_ReverseReads_filtered_batchs",START,"_",END,".png"), width=13, height=15, units="in", res=300)
+  
+  plotQualityProfile(filtRs[START:END])
+  
+  dev.off()
+}
+
+
+
+
+###########################
+## Learn the error rates ##
+###########################
+# Step description via the DADA2 tutorial: The DADA2 algorithm makes use of a parametric error model (err) and every amplicon dataset has a different set of error rates. The learnErrors method learns this error model from the data, by alternating estimation of the error rates and inference of sample composition until they converge on a jointly consistent solution. As in many machine-learning problems, the algorithm must begin with an initial guess, for which the maximum possible error rates in this data are used (the error rates if only the most abundant sequence is correct and all the rest are errors).
+
+#nbases right now is 5 million so it will take around 5 million bases (taking sequentelty from samples) for its model, I also randomized the samples/reads taken for this parameter so the model isnt just based on the first couple of samples
+
+
+## Error rates forward reads 
+errF <- learnErrors(filtFs,nbases = 2e8,randomize = TRUE,multithread=TRUE)
+
+# PLot error rates for forward reads 
+png("dada2_plot_errors_forwardreads.png", width=18, height=15, units="in", res=300)
+
+plotErrors(errF, nominalQ=TRUE)
+
+dev.off()
+
+
+
+## error rates reverse reads ##
+errR <- learnErrors(filtRs,nbases = 2e8,randomize = TRUE, multithread=TRUE)
+
+## Plot error rates
+png("dada2_plot_errors_reversereads.png", width=18, height=15, units="in", res=300)
+
+plotErrors(errR, nominalQ=TRUE)
+
+dev.off()
+
+
+
+
+######################
+## Sample Inference ## 
+######################
+#  apply DADA2's core sample inference algorithm to the filtered and trimmed sequence data.
+
+## Sample inference forward reads
+dadaFs <- dada(filtFs, err=errF, multithread=TRUE)
+
+# Save as object 
+saveRDS(dadaFs, "dadaFs.rds")
+
+
+## Sample inference reverse reads 
+dadaRs <- dada(filtRs, err=errR, multithread=TRUE)
+
+# Save as object 
+saveRDS(dadaRs, "dadaRs.rds")
+
+
+
+
+########################
+## Merge paired reads ##
+########################
+# Per DADA2 tutorial: We now merge the forward and reverse reads together to obtain the full denoised sequences. Merging is performed by aligning the denoised forward reads with the reverse-complement of the corresponding denoised reverse reads, and then constructing the merged “contig” sequences. By default, merged sequences are only output if the forward and reverse reads overlap by at least 12 bases, and are identical to each other in the overlap region (but these conditions can be changed via function arguments).
+
+mergers <- mergePairs(dadaFs, filtFs, dadaRs, filtRs, verbose=TRUE)
+
+lapply(names(mergers), function(x) write.table(mergers[[x]], file=paste0(x,"_merged.txt"),col.names = TRUE,row.names = FALSE, quote = FALSE, sep="\t"))
+
+
+
+
+##############################
+## Construct sequence table ##
+##############################
+# construct an amplicon sequence variant table (ASV) table
+seqtab <- makeSequenceTable(mergers)
+
+# Can use to double check deminsions (No. sample and variants)
+dim(seqtab)
+
+# Inspect distribution of sequence lengths
+merged_sequence_length_distributions <- table(nchar(getSequences(seqtab)))
+
+# Save distribution 
+write.table(merged_sequence_length_distributions, "merged_sequence_length_distributions.txt",col.names = FALSE,row.names = FALSE, quote = FALSE, sep="\t")
+
+
+
+
+#####################
+## Remove chimeras ##
+#####################
+#The core dada method corrects substitution and indel errors, but chimeras remain. Fortunately, the accuracy of sequence variants after denoising makes identifying chimeric ASVs simpler than when dealing with fuzzy OTUs. Chimeric sequences are identified if they can be exactly reconstructed by combining a left-segment and a right-segment from two more abundant “parent” sequences.
+seqtab.nochim <- removeBimeraDenovo(seqtab, method="consensus", multithread=TRUE, verbose=TRUE)
+dim(seqtab.nochim)
+
+
+
+
+
+######################################
+## Track reads through the pipeline ##
+######################################
+#As a final check of our progress, we’ll look at the number of reads that made it through each step in the pipeline
+getN <- function(x) sum(getUniques(x)) # Function to count unique reads
+
+track <- cbind(out, sapply(dadaFs, getN), sapply(dadaRs, getN), sapply(mergers, getN), rowSums(seqtab.nochim)) # Data frame with the number of unique reads at each step; If processing a single sample, remove the sapply calls: e.g. replace sapply(dadaFs, getN) with getN(dadaFs)
+
+colnames(track) <- c("input", "filtered", "denoisedF", "denoisedR", "merged", "nonchim") # Set column names 
+
+rownames(track) <- sample.names # Set row names 
+
+# Add another columnshowing number of reads removed after removing chimeras
+track.n <- as.data.frame(track) %>%
+  mutate(read.percentage.post.nochim = (nonchim/merged)) %>%
+  rownames_to_column("sample")
+
+## Save 
+write.table(track.n, "dada2_pipeline_read_tracker.txt",col.names = TRUE,row.names = FALSE, quote = FALSE, sep="\t")
+
+
+## Get similar progress for ASVs before and after chimera removal 
+asv_counts_per_sample.nochim <- as.data.frame(rowSums(seqtab.nochim > 0)) %>%
+  rownames_to_column("sample") %>%
+  dplyr::rename(asv.count.nochimera=`rowSums(seqtab.nochim > 0)`) #post chimera asv count 
+
+asv_counts_per_sample <- as.data.frame(rowSums(seqtab > 0))  %>%
+  rownames_to_column("sample") %>%
+  dplyr::rename(asv.count=`rowSums(seqtab > 0)`)  #pre chimera removal asv count 
+
+# Join and save 
+asv_count_data <- asv_counts_per_sample %>%
+  dplyr::left_join(asv_counts_per_sample.nochim, by="sample")
+
+write.table(asv_count_data, "dada2_pipeline_asv_tracker.txt",col.names = TRUE,row.names = FALSE, quote = FALSE, sep="\t")
+
+
+
+
+#############################################
+## Save final ASV table and sequence data  ##
+#############################################
+## RSD file 
+saveRDS(seqtab.nochim, "data2_nochimeras_seqtab_final.rds")
+
+
+
+## Create fasta file containing ALL ASV sequences
+# Prepare sequences and headers:
+asv_seqs <- colnames(seqtab.nochim)
+asv_headers <- paste('>ASV', 1:ncol(seqtab.nochim), sep = '_')
+asv_samples <- rownames(seqtab.nochim)
+# Interleave headers and sequences:
+asv_fasta <- c(rbind(asv_headers, asv_seqs))
+
+# Write fasta file:
+write(asv_fasta, file = file.path('ASVs.fa'))
+
+
+
+## Create a fasta file of ASV sequences for each SAMPLE
+## ALL sample data frame information 
+fasta.tab <- as.data.frame(seqtab.nochim) %>%
+  rownames_to_column('sample') %>%
+  as_tibble() %>%
+  pivot_longer(-sample, names_to = 'seq', values_to = 'size') %>%
+  filter(size > 0) %>%
+  mutate(seq.length=nchar(getSequences(seq))) %>%
+  group_by(seq) %>%
+  mutate(asv_id=paste0('ASV_',cur_group_id())) %>%
+  ungroup() %>%
+  group_by(sample) %>%
+  mutate(seq.name = paste0(sample, '.fasta', '.', 1:n(), ';size=', size, ";sequence_length=",seq.length,";asv_id=",asv_id)) %>%
+  ungroup() 
+
+
+## Subset of data only including the unique ASVs
+fasta.tab.n <- fasta.tab %>%
+  select(seq,asv_id) %>%
+  unique()
+
+## Sample list 
+sample.list <- unique(fasta.tab$sample)
+
+for (ID in sample.list) {
+  
+  print(ID)
+  
+  fasta.tab.i <- fasta.tab %>%
+    filter(sample == ID) %>%
+    select(seq.name, seq)
+  
+  write.fasta(as.list(fasta.tab.i$seq), fasta.tab.i$seq.name, file.path(DADA2_DIR,paste0(ID,'_asv.fasta')), open = 'w', nbchar = 60, as.string = F)
+}
+
+## Subset of data only including the unique ASVs
+asv_id.list <- unique(fasta.tab$asv_id)
+
+for (ID in asv_id.list) {
+  
+  print(ID)
+  
+  fasta.tab.i <- fasta.tab %>%
+    filter(asv_id == ID) %>%
+    select(asv_id, seq)
+  
+  write.fasta(as.list(fasta.tab.i$seq), fasta.tab.i$asv_id, file.path(DADA2_DIR,paste0(ID,'.fasta')), open = 'w', nbchar = 60, as.string = F)
+}
+```
+
+### `c_dada2_wrapper.slurm`
+
+Slurm wrapper script for `c_dada2.r`, to run `c_dada2.r` use `sbatch c_dada2_wrapper.slurm`
+
+```{bash,eval=FALSE}
+#!/bin/bash
+#SBATCH --job-name=c_dada2_wrapper
+#SBATCH --mem=[INSERT_MEMORY]
+#SBATCH -c [INSERT_CORES]
+#SBATCH --time=[INSERT_MAX_ALLOWED_RUN_TIME]
+#SBATCH --mail-type=END,FAIL,TIME_LIMIT_80,TIME_LIMIT_90
+#SBATCH --mail-user=[INSERT_EMAIL_FOR_UPDATES]
+
+######################
+## SET UP DIRECTORY ##
+######################
+
+# Call helper script
+source /full/path/to/scripts/helpers.sh
+
+# Path to Rscript
+RSCRIPT=${SCRIPT_DIR}/c_dada2.r
+
+## Variables to pass to R script ##
+READ_DIR=${NO_PRIMER_READ_DIR} 
+
+# This will be the second parameter corresponding to the directory with DADA2 output
+DADA2_DIR=${DADA2_DIR}
+
+# Third parameter to directory with sequencing reads trimmed and filtered via DADA2
+DADA2_FILTERED_READS=${DADA2_DIR}/dada2_filtered_reads
+
+
+# Make directories if not already present 
+mkdir -p ${DADA2_DIR}
+
+mkdir -p ${DADA2_FILTERED_READS}
+
+#################################
+## Run R script with vairables ##
+#################################
+Rscript ${RSCRIPT} ${READ_DIR} ${DADA2_DIR} 
+```
+
+## Step 4: BLAST ASV sequences to *ospC*
+
+### `d_blast_asvs.slurm`
+
+Take the ASV fasta file created in the `c_dada2.r` script (ASVs.fa) and Identify their top BLAST hit when using a custom *ospC* BLAST database. The database will be created using a modified version of the [Di et al. (2018)](https://pubmed.ncbi.nlm.nih.gov/30158192/) *ospC* reference fasta file by including the reference sequence for *ospC* major allele E3 (NCBI accession number: EF592545). This reference fasta file can be found under `ospC_reference_Di_E3.fasta`
+
+```{bash, eval=FALSE}
+#!/bin/bash
+#SBATCH --job-name=d_blast_asvs
+#SBATCH --mem=[INSERT_MEMORY]
+#SBATCH -c [INSERT_CORES]
+#SBATCH --time=[INSERT_MAX_ALLOWED_RUN_TIME]
+#SBATCH --mail-type=END,FAIL,TIME_LIMIT_80,TIME_LIMIT_90
+#SBATCH --mail-user=[INSERT_EMAIL_FOR_UPDATES]
+
+
+######################
+## SET UP DIRECTORY ##
+######################
+
+# Call helper script
+source /full/path/to/scripts/helpers.sh
+
+# Create directories if not already present 
+mkdir -p ${BLAST_DIR}
+
+mkdir -p ${DB_DIR}
+
+
+###########################
+## create blast database ##
+###########################
+
+# Go into BLAST directory 
+# Make a blast database
+${MAKEBLASTDB} \
+  -in ${OSPC_REF_UPDATED} \
+  -dbtype nucl \
+  -out ${DB_DIR} \
+  -hash_index \
+  -parse_seqids
+  
+  
+
+##################################
+## Blast ASVs to blast database ##
+##################################
+# Nucleotide blast to ospC reference; Output columns are as followed:qseqid (query sequence ID), sseqid (subject, database hit, sequence ID), pident (percentage of identical matches), length (alignment length), mismatch (number of mismatches), gapopen (number of gap openings), qstart (start of alignment in query sequence),qend(end of alignment in query sequence), sstart (start of alignment in subject sequence), send (end of alignment in subject sequence), evalue (expect value; i.e., E-value), bitscore (bit score)
+${BLASTN} \
+  -query ${DADA2_DIR}/ASV_all.fasta \
+  -db ${DB_DIR} \
+  -out ${ASV_OSPC_BLAST_RESULTS} \
+  -outfmt 6 \
+  -evalue 1e-50
+
+
+##################
+## Get top hits ##
+##################
+# For each ASV sequence find the sequences's top BLAST hit 
+
+# First get a file with each sequence ID in ASV_all.fasta
+grep ">" ${DADA2_DIR}/ASV_all.fasta | sed 's/>//' > ${BLAST_DIR}/asv_sequenceIDs.txt
+
+# Loop through asv_sequenceIDs.txt and get top blast hits for each sequnce 
+for i in $(cat ${BLAST_DIR}/asv_sequenceIDs.txt); do
+  echo "Processing $i"
+  
+  SEQ_ID=$(echo $i | awk -F';' '{print $1}' )
+
+  BLAST_HITS=$(grep $i ${ASV_OSPC_BLAST_RESULTS})
+  
+  if [ "$BLAST_HITS" = "" ]; then
+    echo "$SEQ_ID has NO blast hits"
+  
+  else
+  ## TOP BLAST HIT #1 INFORMATION 
+  TOP_HIT_1=$(grep $i ${ASV_OSPC_BLAST_RESULTS} | sed -n '1p') #blast output line
+  sseqid_1=$(echo $TOP_HIT_1 |awk '{print $2}')
+  pident_1=$(echo $TOP_HIT_1 |awk '{print $3}')
+  evalue_1=$(echo $TOP_HIT_1 |awk '{print $11}')
+  bitscore_1=$(echo $TOP_HIT_1 |awk '{print $12}')
+  
+  ## TOP BLAST HIT #2 INFORMATION 
+  TOP_HIT_2=$(grep $i ${ASV_OSPC_BLAST_RESULTS} | sed -n '2p') #blast output line
+  sseqid_2=$(echo $TOP_HIT_2 |awk '{print $2}')
+  pident_2=$(echo $TOP_HIT_2 |awk '{print $3}')
+  evalue_2=$(echo $TOP_HIT_2 |awk '{print $11}')
+  bitscore_2=$(echo $TOP_HIT_2 |awk '{print $12}')
+
+
+## TOP BLAST HIT #3 INFORMATION 
+  TOP_HIT_3=$(grep $i ${ASV_OSPC_BLAST_RESULTS} | sed -n '3p') #blast output line
+  sseqid_3=$(echo $TOP_HIT_3 |awk '{print $2}')
+  pident_3=$(echo $TOP_HIT_3 |awk '{print $3}')
+  evalue_3=$(echo $TOP_HIT_3 |awk '{print $11}')
+  bitscore_3=$(echo $TOP_HIT_3 |awk '{print $12}')
+  
+  
+  ## Print outout 
+  printf "${SEQ_ID} top 3 ospC hits:\n \tTop Hit #1: ${sseqid_1} (Bitscore: ${bitscore_1}, Percent identity: ${pident_1})\n  \tTop Hit #2: ${sseqid_2} (Bitscore: ${bitscore_2}, Percent identity: ${pident_2})\n \tTop Hit #3: ${sseqid_3} (Bitscore: ${bitscore_3}, Percent identity: ${pident_3})\n" >> ${BLAST_DIR}/ospC_blast_top3hits_1eneg50.txt
+  fi
+done
+
+```
+
+After this, downstream analyses were conducted in R and are included in a separate file
